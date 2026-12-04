@@ -2,7 +2,6 @@ package ai.openmaic.mobile;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
-import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -26,21 +25,32 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 
+import androidx.activity.ComponentActivity;
+
 import org.json.JSONObject;
 
 import java.io.File;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * The app's only screen: a WebView pointed at the OpenMAIC server running in
- * this same process.
+ * The app's two surfaces: a native home drawn with Miuix, and a WebView pointed
+ * at the OpenMAIC server running in this same process.
  *
  * There is no local HTML here. The WebView loads `http://127.0.0.1:PORT`, the
  * Next.js server {@link NodePayload} starts, exactly as a browser on a desktop
  * would load it — which is what makes the app behave like the web app instead
  * of a reimplementation of it.
+ *
+ * Both surfaces live in one activity on purpose. Switching is a visibility
+ * change, not a navigation: a second activity would destroy the WebView on the
+ * way out, and coming back would reload the page and drop the conversation.
+ *
+ * [ComponentActivity] rather than a plain Activity: a ComposeView needs a
+ * lifecycle, saved-state and ViewModel owner, and this is what supplies them.
+ * The theme is `android:Theme.Material.*`, so AppCompatActivity (which demands
+ * an AppCompat theme) is not an option.
  */
-public class MainActivity extends Activity {
+public class MainActivity extends ComponentActivity {
 
     private static final String TAG = "OpenMAIC";
 
@@ -56,6 +66,8 @@ public class MainActivity extends Activity {
     private static final long BOOT_TIMEOUT_MS = 180_000;
 
     private WebView webView;
+    /** The native home, composed above the WebView. */
+    private MiuixShellHost shell;
     /** The draggable settings handle that floats above the page. */
     private View settingsHandle;
     private View splash;
@@ -115,6 +127,7 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> {
             if (serverWasReady) return;
             setStatus(text);
+            if (shell != null) shell.updateStatus(text, false);
         });
     }
 
@@ -165,6 +178,18 @@ public class MainActivity extends Activity {
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         applyDisplayCutoutPadding(root);
+
+        // The native home sits directly above the WebView and stays composed for
+        // the whole session. Switching is only a visibility change, so returning
+        // from the web finds the page exactly as it was left — the JavaScript
+        // context, the scroll position and any in-flight conversation included.
+        shell = new MiuixShellHost(this);
+        shell.setOnOpenWeb(this::showWeb);
+        // Hidden until the first paint: the splash owns the screen while the
+        // runtime unpacks, and two loading screens would just compete.
+        shell.setVisible(false);
+        root.addView(shell.getView(), new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout splashGroup = new LinearLayout(this);
         splashGroup.setOrientation(LinearLayout.VERTICAL);
@@ -408,9 +433,10 @@ public class MainActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 if (splash != null && splash.getVisibility() == View.VISIBLE) {
                     splash.setVisibility(View.GONE);
-                    // The page now owns the screen; the floating handle is the
-                    // way back to the shell's settings from here on.
-                    if (settingsHandle != null) settingsHandle.setVisibility(View.VISIBLE);
+                    // First paint: hand the screen to the native home rather than
+                    // the page. The WebView has finished loading underneath, so
+                    // "网页版" is instant and shows a rendered page, not a spinner.
+                    showShell();
                 }
                 injectFileSaveBridge(view);
             }
@@ -512,7 +538,10 @@ public class MainActivity extends Activity {
         while (System.currentTimeMillis() < deadline) {
             if (portAcceptsConnections()) {
                 serverWasReady = true;
-                runOnUiThread(() -> webView.loadUrl(START_URL));
+                runOnUiThread(() -> {
+                    if (shell != null) shell.updateStatus("本地服务已就绪", true);
+                    webView.loadUrl(START_URL);
+                });
                 maybeCheckForUpdatesOnLaunch();
                 return;
             }
@@ -638,6 +667,31 @@ public class MainActivity extends Activity {
         } catch (Exception notYet) {
             return false;
         }
+    }
+
+    // ------------------------------------------------------- surface switching
+
+    /**
+     * Show the native home, keeping the WebView alive underneath.
+     *
+     * INVISIBLE rather than GONE on the WebView: GONE re-measures it to zero,
+     * and some WebView builds suspend timers and media while the view has no
+     * size — which would break the "the conversation is still running" promise
+     * this whole arrangement exists for. INVISIBLE keeps the layout intact.
+     */
+    private void showShell() {
+        if (shell != null) shell.setVisible(true);
+        if (webView != null) webView.setVisibility(View.INVISIBLE);
+        // The handle floats above everything; over the home it would look like
+        // part of the shell and compete with the "网页版" action.
+        if (settingsHandle != null) settingsHandle.setVisibility(View.GONE);
+    }
+
+    /** Reveal the page. The shell stays composed, so coming back is instant. */
+    private void showWeb() {
+        if (shell != null) shell.setVisible(false);
+        if (webView != null) webView.setVisibility(View.VISIBLE);
+        if (settingsHandle != null) settingsHandle.setVisibility(View.VISIBLE);
     }
 
     private void setStatus(String text) {
@@ -1296,8 +1350,16 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (webView != null && webView.canGoBack()) {
-            webView.goBack();
+        // In the web surface, back first unwinds the page's own history. Once
+        // there is nowhere left to go it lands on the native home rather than
+        // leaving the app — before this, a user who entered the web had no way
+        // back to the shell at all.
+        if (webView != null && webView.getVisibility() == View.VISIBLE) {
+            if (webView.canGoBack()) {
+                webView.goBack();
+                return;
+            }
+            showShell();
             return;
         }
         super.onBackPressed();

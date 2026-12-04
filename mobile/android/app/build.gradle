@@ -4,6 +4,10 @@ plugins {
     // version, so the probe has to prove this AGP can still drive the JNI
     // build before any of it is added.
     id 'com.android.application' version '9.1.0'
+    // External Kotlin, with AGP's new DSL turned off (android.newDsl=false):
+    // KGP 2.5.0 still references BaseVariant, which the new DSL removes.
+    id 'org.jetbrains.kotlin.android' version '2.5.0'
+    id 'org.jetbrains.kotlin.plugin.compose' version '2.5.0'
 }
 
 /**
@@ -41,20 +45,13 @@ def keystorePath = System.getenv('OPENMAIC_KEYSTORE_PATH')
 
 android {
     namespace 'ai.openmaic.mobile'
-    // 37 is required by the Compose 1.13 / Miuix artifacts this branch is a
-    // probe for. AGP 9 replaced the plain property with a block: the old
-    // `compileSdk 37` form is gone, not just deprecated.
-    // targetSdk stays at 36 for now: raising it changes runtime behaviour
-    // (edge-to-edge, permissions) and has nothing to do with whether the
-    // toolchain upgrade builds.
-    compileSdk {
-        // The side-by-side packages are per minor (platforms;android-37.2), and
-        // miuix-ui's AAR metadata asks for exactly minor 2 — a bare release(37)
-        // resolves to the android-37.0 platform and then fails to find it.
-        version = release(37) {
-            minorApiLevel = 2
-        }
-    }
+    // Legacy DSL (android.newDsl=false) has no block form of compileSdk, so the
+    // platform hash string is how the minor is expressed. A bare `37` compiles
+    // against android-37.0, and miuix-ui's AAR metadata asks for minor 2 — the
+    // build fails with "Failed to find target with hash string 'android-37'".
+    // targetSdk stays at 36 on purpose: raising it changes runtime behaviour
+    // (edge-to-edge, permissions) and has nothing to do with this upgrade.
+    compileSdkVersion 'android-37.2'
     ndkVersion '27.2.12479018'
 
     defaultConfig {
@@ -133,6 +130,9 @@ android {
 
     buildFeatures {
         buildConfig true
+        // Compose is opt-in per module; the Kotlin plugin alone does not
+        // enable it.
+        compose true
     }
 
     compileOptions {
@@ -144,6 +144,17 @@ android {
         // The payload is opaque to lint, and the wrapper's own warnings are not
         // worth failing a release build over.
         abortOnError false
+    }
+}
+
+/**
+ * Kotlin must target the same bytecode level as the Java sources (21), or AGP
+ * fails the build with "Inconsistent JVM-target compatibility". Kotlin's own
+ * default is 1.8, so this is not optional once the module contains both.
+ */
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21
     }
 }
 
@@ -187,6 +198,16 @@ tasks.matching { it.name.startsWith('merge') && it.name.endsWith('Assets') }.con
 dependencies {
     implementation 'androidx.appcompat:appcompat:1.7.1'
     implementation 'androidx.webkit:webkit:1.14.0'
+    // The native shell. miuix-ui pulls Compose 1.13 (foundation/ui/runtime)
+    // transitively, so those are not declared here: pinning them separately is
+    // how version skew between the ComposeView host and the Miuix widgets
+    // usually happens.
+    implementation 'top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-rc04'
+    // ComponentActivity is what gives a ComposeView its lifecycle, saved-state
+    // and ViewModel owners. appcompat already drags activity in, but relying on
+    // a transitive version for a class the activity *extends* is how a future
+    // appcompat bump silently breaks the host.
+    implementation 'androidx.activity:activity:1.11.0'
 }
 
 /**
@@ -197,11 +218,15 @@ dependencies {
  * jdk-specific artifacts' classes moved *into* the main stdlib — so both on the
  * classpath is a hard duplicate-class error, not a version warning. Forcing
  * the whole family onto one resolved version is the standard resolution.
+ *
+ * 2.5.0 rather than 2.0.21: miuix-ui is compiled against 2.5.0, and holding the
+ * stdlib back would make the Kotlin compiler see a runtime older than the one
+ * the library was built for.
  */
 configurations.configureEach {
     resolutionStrategy {
-        force 'org.jetbrains.kotlin:kotlin-stdlib:2.0.21'
-        force 'org.jetbrains.kotlin:kotlin-stdlib-jdk7:2.0.21'
-        force 'org.jetbrains.kotlin:kotlin-stdlib-jdk8:2.0.21'
+        force 'org.jetbrains.kotlin:kotlin-stdlib:2.5.0'
+        force 'org.jetbrains.kotlin:kotlin-stdlib-jdk7:2.5.0'
+        force 'org.jetbrains.kotlin:kotlin-stdlib-jdk8:2.5.0'
     }
 }

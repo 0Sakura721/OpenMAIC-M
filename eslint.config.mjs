@@ -21,6 +21,16 @@ const AI_SDK_DYNAMIC_IMPORT_BAN = [
     message:
       'Call the model through callLLM / streamLLM in @/lib/ai/llm instead of importing the AI SDK dynamically (template-literal form of the same bypass).',
   },
+  // require('ai') used to be caught only by the inherited repo-wide
+  // @typescript-eslint/no-require-imports. That rule is now exempted for .cjs
+  // files (mobile/runtime/pg-pglite.cjs is a CommonJS shim where require is the
+  // module system), so the guard needs its own selector — otherwise the .cjs row
+  // of tests/lint-llm-entry-guard.test.ts reopens exactly the door it pins.
+  {
+    selector: "CallExpression[callee.name='require'][arguments.0.value='ai']",
+    message:
+      "Call the model through callLLM / streamLLM in @/lib/ai/llm instead of require('ai') — that is where usage accounting, the LLM_THINKING_DISABLED kill switch, and per-provider thinking resolution are applied.",
+  },
 ];
 
 const eslintConfig = defineConfig([
@@ -595,9 +605,10 @@ const eslintConfig = defineConfig([
   //   - `import * as ai from 'ai'`         → this rule too; ESLint reports a
   //     namespace import when `importNames` is set, since the namespace would
   //     carry the restricted name
-  //   - `require('ai')`                    → the repo-wide
-  //     `@typescript-eslint/no-require-imports` (inherited from
-  //     eslint-config-next/typescript) already forbids require() anywhere
+  //   - `require('ai')`                    → the require selector in
+  //     AI_SDK_DYNAMIC_IMPORT_BAN. It cannot lean on the repo-wide
+  //     `@typescript-eslint/no-require-imports` any more: that rule is exempted
+  //     for .cjs files, where require is the module system.
   //   - `await import('ai')`               → the no-restricted-syntax block below
   // An `eslint-disable` comment defeats any of them, which is the point: the
   // bypass has to be written down where a reviewer sees it.
