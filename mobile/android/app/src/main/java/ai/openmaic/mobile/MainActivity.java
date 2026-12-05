@@ -13,6 +13,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.ConsoleMessage;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -59,6 +60,9 @@ public class MainActivity extends ComponentActivity {
 
     /** Where the in-process server listens. Loopback only: nothing is exposed. */
     static final int SERVER_PORT = 7010;
+
+    /** Name the page calls back on: `openmaicNative.onCourses(json)`. */
+    private static final String COURSE_BRIDGE = "openmaicNative";
 
     private static final String START_URL = "http://127.0.0.1:" + SERVER_PORT + "/";
 
@@ -185,6 +189,7 @@ public class MainActivity extends ComponentActivity {
         // context, the scroll position and any in-flight conversation included.
         shell = new MiuixShellHost(this);
         shell.setOnOpenWeb(this::showWeb);
+        shell.setOnOpenCourse(this::openCourse);
         // Hidden until the first paint: the splash owns the screen while the
         // runtime unpacks, and two loading screens would just compete.
         shell.setVisible(false);
@@ -353,6 +358,11 @@ public class MainActivity extends ComponentActivity {
     private void configureWebView() {
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
+        // The course list crosses this bridge (see CourseBridge): the page runs
+        // the fetch because the owner cookie is HttpOnly, and hands the JSON
+        // back here. The interface is only reachable from this WebView, which
+        // loads loopback only.
+        webView.addJavascriptInterface(new CourseBridge(), COURSE_BRIDGE);
         settings.setDomStorageEnabled(true);
         // The app is a single origin on loopback, and the server sets cookies
         // for its anonymous owner; without this every launch is a new owner.
@@ -438,6 +448,11 @@ public class MainActivity extends ComponentActivity {
                     // "网页版" is instant and shows a rendered page, not a spinner.
                     showShell();
                 }
+                // Ask for the library on every load: the page navigates after a
+                // course is created or deleted, and the shell's list has to
+                // follow. The in-page flag makes this a no-op on the same
+                // document.
+                requestCourses(view);
                 injectFileSaveBridge(view);
             }
         });
@@ -692,6 +707,60 @@ public class MainActivity extends ComponentActivity {
         if (shell != null) shell.setVisible(false);
         if (webView != null) webView.setVisibility(View.VISIBLE);
         if (settingsHandle != null) settingsHandle.setVisibility(View.VISIBLE);
+    }
+
+    // ------------------------------------------------------------ course library
+
+    /**
+     * Receives the course library from the page.
+     *
+     * `@JavascriptInterface` callbacks arrive on a binder thread, so the state
+     * write hops to the UI thread — Compose snapshot state is not safe to touch
+     * from anywhere else.
+     */
+    private final class CourseBridge {
+        @JavascriptInterface
+        public void onCourses(String json) {
+            if (json == null) return;
+            runOnUiThread(() -> {
+                if (shell != null) shell.onCoursesJson(json);
+            });
+        }
+    }
+
+    /**
+     * Ask the page for the library, once per document load.
+     *
+     * The page performs the request rather than this app: the owner cookie is
+     * HttpOnly, so `CookieManager.getCookie()` cannot see it and a native HTTP
+     * client would come back with an empty library. The flag lives on `window`,
+     * so it resets on navigation — after the user creates or deletes a course in
+     * the web app, the next load refreshes the list.
+     */
+    private void requestCourses(WebView view) {
+        view.evaluateJavascript(
+                "(function(){"
+                        + "if(window.__openmaicCoursesAsked)return 'skip';"
+                        + "window.__openmaicCoursesAsked=true;"
+                        + "fetch('/api/stages',{credentials:'same-origin'})"
+                        + ".then(function(r){return r.ok?r.json():{stages:[]}})"
+                        + ".then(function(d){openmaicNative.onCourses(JSON.stringify(d))})"
+                        + ".catch(function(){openmaicNative.onCourses('{\"stages\":[]}')});"
+                        + "return 'asked';"
+                        + "})()",
+                null);
+    }
+
+    /**
+     * Open one course in the web surface.
+     *
+     * A same-origin navigation from the library page the WebView already holds,
+     * so the runtime, the owner cookie and the session all stay.
+     */
+    private void openCourse(String courseId) {
+        if (webView == null || courseId == null || courseId.isEmpty()) return;
+        showWeb();
+        webView.loadUrl(START_URL + "classroom/" + Uri.encode(courseId));
     }
 
     private void setStatus(String text) {
