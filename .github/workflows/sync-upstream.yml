@@ -21,12 +21,6 @@ name: Sync upstream
 # type-check would turn main red and take the next APK build down with it.
 
 on:
-  schedule:
-    # Once a day, at 00:00 UTC. Upstream merges in bursts, so a daily pass picks
-    # up a whole day's work in one merge commit rather than several small ones,
-    # and the time is predictable: a sync that ran every six hours landed at
-    # whatever hour the offset happened to fall on.
-    - cron: '0 0 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
